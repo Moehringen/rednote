@@ -37,6 +37,18 @@ def _is_avatar_url(value: str) -> bool:
     )
 
 
+def _looks_like_video_url(value: str) -> bool:
+    parsed = urlparse(value)
+    path = parsed.path.casefold()
+    host = parsed.netloc.casefold()
+    return (
+        path.endswith((".mp4", ".m3u8", ".m4v", ".mov", ".webm"))
+        or "/stream/" in path
+        or "sns-video" in host
+        or "video" in host
+    )
+
+
 def _published_at(value: str, timezone: str) -> str | None:
     text = " ".join(value.split())
     if not text:
@@ -89,11 +101,15 @@ sections => sections.map(section => {
   const title = links
     .map(a => (a.textContent || "").trim())
     .find(value => value && value !== "琢磨鸟" && !/^Pinned$/i.test(value)) || "";
+  const videoMarker = section.querySelector(
+    "video, [data-video], [data-type='video'], [class*='video'], [aria-label*='play']"
+  );
   return {
     note_id: match ? match[1] : "",
     title,
     href,
     is_pinned: /Pinned/i.test(section.textContent || ""),
+    note_type: videoMarker ? "video" : "",
   };
 }).filter(row => row.note_id)
 """
@@ -148,9 +164,28 @@ _DETAIL_SCRIPT = r"""
     addImageUrl(node.getAttribute?.("data-url"));
     addImageUrl(getComputedStyle(node).backgroundImage);
   }
-  const videos = Array.from(document.querySelectorAll(".note-container video"))
-    .map(video => video.currentSrc || video.src || video.querySelector("source")?.src || "")
-    .filter(Boolean);
+  const videoNodes = Array.from(document.querySelectorAll(
+    ".note-container video, .note-container [data-video], " +
+    ".note-container [data-type='video'], .note-container [class*='video-player'], " +
+    ".note-container [class*='videoPlayer'], .note-container [class*='video']"
+  ));
+  const videos = Array.from(document.querySelectorAll(".note-container video, video"))
+    .flatMap(video => [
+      video.currentSrc,
+      video.src,
+      video.querySelector("source")?.src,
+      video.getAttribute("data-src"),
+      video.getAttribute("data-url")
+    ])
+    .filter(value => value && /^(?:https?:|\/\/)/i.test(value));
+  const resourceVideos = performance.getEntriesByType("resource")
+    .map(entry => entry.name)
+    .filter(value => /(?:\.mp4|\.m3u8|\.m4v|\.mov|\.webm)(?:$|[?#])|\/stream\//i.test(value));
+  const videoMetadata = Array.from(document.querySelectorAll(
+    "meta[property^='og:video'], meta[name='twitter:player:stream'], link[as='video']"
+  ))
+    .map(node => node.content || node.href || "")
+    .filter(value => value && /^(?:https?:|\/\/)/i.test(value));
   const covers = Array.from(document.querySelectorAll(".note-container video[poster]"))
     .map(video => video.poster)
     .filter(Boolean);
@@ -160,7 +195,8 @@ _DETAIL_SCRIPT = r"""
     published_at: noteContent?.querySelector(".date, .bottom-container .date")?.textContent?.trim() || "",
     tags,
     images: Array.from(imageUrls),
-    videos: Array.from(new Set(videos)),
+    videos: Array.from(new Set([...videos, ...resourceVideos, ...videoMetadata])),
+    has_video_marker: videoNodes.length > 0 || videos.length > 0 || resourceVideos.length > 0 || videoMetadata.length > 0,
     covers: Array.from(new Set(covers)),
     url: location.href.split("?")[0],
   };
@@ -205,10 +241,20 @@ class BrowserXhsClient:
         }
         self.remote_debugging_port = int(os.getenv("BROWSER_REMOTE_DEBUGGING_PORT", "9222"))
         self._identity: ProfileIdentity | None = None
+        self._captured_video_urls: list[str] = []
+        self._profile_note_types: dict[str, str] = {}
 
     async def _start(self) -> None:
-        if self._page is not None:
+        connected = self._browser is not None and self._browser.is_connected()
+        if connected and self._context is not None:
+            if self._page is not None and not self._page.is_closed():
+                return
+            pages = [page for page in self._context.pages if not page.is_closed()]
+            self._page = pages[0] if pages else await self._context.new_page()
+            self._attach_page(self._page)
             return
+        if self._playwright is not None:
+            await self._disconnect_playwright()
         try:
             from playwright.async_api import async_playwright
         except ImportError as exc:
@@ -218,7 +264,10 @@ class BrowserXhsClient:
         self.browser_profile_dir.mkdir(parents=True, exist_ok=True)
         self._playwright = await async_playwright().start()
         endpoint = f"http://127.0.0.1:{self.remote_debugging_port}"
-        if not self.attach_existing:
+        if not self.attach_existing and (
+            self._browser_process is None or self._browser_process.poll() is not None
+        ):
+            self._browser_process = None
             executable = self._browser_executable()
             command = [
                 str(executable),
@@ -253,9 +302,36 @@ class BrowserXhsClient:
         self._browser = await self._playwright.chromium.connect_over_cdp(endpoint)
         self._context = self._browser.contexts[0] if self._browser.contexts else None
         if self._context is None:
+            await self._disconnect_playwright()
             raise XhsCLIError("browser remote debugging returned no persistent context")
-        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
-        self._page.set_default_timeout(15_000)
+        pages = [page for page in self._context.pages if not page.is_closed()]
+        self._page = pages[0] if pages else await self._context.new_page()
+        self._attach_page(self._page)
+
+    def _attach_page(self, page: object) -> None:
+        page.set_default_timeout(15_000)
+        page.on("request", self._capture_video_request)
+
+    def _capture_video_request(self, request: object) -> None:
+        url = request.url
+        if (
+            (request.resource_type == "media" and "rednote" in urlparse(url).netloc.casefold())
+            or _looks_like_video_url(url)
+        ):
+            if url not in self._captured_video_urls:
+                self._captured_video_urls.append(url)
+
+    async def _disconnect_playwright(self) -> None:
+        playwright = self._playwright
+        self._browser = None
+        self._context = None
+        self._page = None
+        self._playwright = None
+        if playwright is not None:
+            try:
+                await playwright.stop()
+            except Exception:
+                pass
 
     async def _wait_for_cdp(self, endpoint: str) -> None:
         for _ in range(150):
@@ -302,23 +378,27 @@ class BrowserXhsClient:
 
     async def close(self) -> None:
         if self._browser is not None and not self.attach_existing:
-            await self._browser.close()
-        if self._context is not None:
-            self._context = None
-        if self._playwright is not None:
-            await self._playwright.stop()
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+        await self._disconnect_playwright()
         await self._stop_browser_process()
-        self._browser = None
-        self._page = None
-        self._playwright = None
 
     async def _navigate(self, url: str) -> None:
-        await self._start()
-        try:
-            await self._page.goto(url, wait_until="domcontentloaded", timeout=45_000)
-        except Exception as exc:
-            raise XhsCLIError(f"browser navigation failed: {type(exc).__name__}") from exc
-        await self._page.wait_for_timeout(1_200)
+        for attempt in range(2):
+            await self._start()
+            try:
+                await self._page.goto(url, wait_until="domcontentloaded", timeout=45_000)
+                await self._page.wait_for_timeout(1_200)
+                return
+            except Exception as exc:
+                target_closed = type(exc).__name__ == "TargetClosedError"
+                disconnected = self._browser is None or not self._browser.is_connected()
+                if attempt == 0 and (target_closed or disconnected):
+                    await self._disconnect_playwright()
+                    continue
+                raise XhsCLIError(f"browser navigation failed: {type(exc).__name__}") from exc
 
     async def _open_profile(self) -> None:
         await self._navigate(self.profile_url)
@@ -414,8 +494,10 @@ class BrowserXhsClient:
                     is_pinned=bool(row.get("is_pinned")),
                     author=identity.nickname,
                     author_user_id=identity.user_id,
+                    note_type=str(row.get("note_type", "")),
                 )
             )
+            self._profile_note_types[note_id] = str(row.get("note_type", ""))
         return result
 
     async def _open_note_from_profile(self, note_id: str) -> None:
@@ -438,6 +520,7 @@ class BrowserXhsClient:
         href = await link.get_attribute("href")
         if not href:
             raise XhsCLIError(f"browser note link had no href for {note_id}")
+        self._captured_video_urls.clear()
         await self._navigate(urljoin(self._page.url, href))
         if not re.search(
             rf"/(?:discovery/item|explore|user/profile/[^/]+)/{re.escape(note_id)}(?:$|[/?#])",
@@ -447,13 +530,16 @@ class BrowserXhsClient:
 
     async def note(self, note_id: str, token: str = "", source_url: str = "") -> Note:
         await self._open_note_from_profile(note_id)
-        return await self._extract_note(note_id, source_url)
+        return await self._extract_note(
+            note_id, source_url, self._profile_note_types.get(note_id, "")
+        )
 
     async def note_from_url(self, source_url: str) -> Note:
         requested_match = re.search(
             r"/(?:discovery/item|explore|user/profile/[^/]+)/([A-Za-z0-9]+)",
             source_url,
         )
+        self._captured_video_urls.clear()
         await self._navigate(source_url)
         match = re.search(
             r"/(?:discovery/item|explore|user/profile/[^/]+)/([A-Za-z0-9]+)", self._page.url
@@ -474,7 +560,9 @@ class BrowserXhsClient:
                 raise XhsCLIError("browser note URL and verified profile fallback did not resolve")
         return await self._extract_note(match.group(1), source_url)
 
-    async def _extract_note(self, note_id: str, source_url: str) -> Note:
+    async def _extract_note(
+        self, note_id: str, source_url: str, profile_note_type: str = ""
+    ) -> Note:
         raw = await self._page.evaluate(_DETAIL_SCRIPT)
         images = [
             str(item)
@@ -482,8 +570,18 @@ class BrowserXhsClient:
             if item and not _is_avatar_url(str(item))
         ]
         videos = [str(item) for item in raw.get("videos", []) if item]
+        videos.extend(
+            url
+            for url in self._captured_video_urls
+            if url not in videos
+        )
         covers = [str(item) for item in raw.get("covers", []) if item]
-        note_type = "video" if videos else ("image" if images else "unsupported")
+        has_video_marker = (
+            bool(raw.get("has_video_marker"))
+            or bool(videos)
+            or profile_note_type.casefold() == "video"
+        )
+        note_type = "video" if has_video_marker else ("image" if images else "unsupported")
         current_url = public_source_url(str(raw.get("url", "")))
         return Note(
             note_id=note_id,

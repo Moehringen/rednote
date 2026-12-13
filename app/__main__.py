@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import logging
 import shutil
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from .accounts import load_account_settings, select_account
@@ -117,6 +119,25 @@ async def main_async(args: argparse.Namespace) -> int:
         from .storage import NoteStore
 
         NoteStore(settings.db_path)
+        status_path = settings.data_dir / "daemon_status.json"
+        if status_path.exists():
+            try:
+                daemon_status = json.loads(status_path.read_text(encoding="utf-8"))
+                updated_at = datetime.fromisoformat(str(daemon_status["updated_at"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                logging.error("daemon status file is invalid")
+                return 1
+            age = datetime.now(updated_at.tzinfo).astimezone() - updated_at.astimezone()
+            state = daemon_status.get("state")
+            if state == "error":
+                logging.error("last scheduled check finished with errors")
+                return 1
+            if state == "running" and age > timedelta(minutes=30):
+                logging.error("scheduled check has been running for over 30 minutes")
+                return 1
+            if age > timedelta(hours=30):
+                logging.error("last scheduled check is more than 30 hours old")
+                return 1
         return 0
     if args.check_x_auth:
         ready, reason = settings.publish_ready

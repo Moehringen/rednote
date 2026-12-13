@@ -40,6 +40,32 @@ def _write_json(path: Path, value: object) -> None:
     path.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _report_errors(report_path: Path) -> list[str]:
+    try:
+        content = report_path.read_text(encoding="utf-8")
+    except OSError:
+        return ["report unavailable"]
+    if "## Errors / limitations" not in content:
+        return ["report has no error section"]
+    section = content.split("## Errors / limitations", 1)[1]
+    section = section.split("## Evidence boundary", 1)[0]
+    errors = [line[2:].strip() for line in section.splitlines() if line.startswith("- ")]
+    return [
+        error
+        for error in errors
+        if error != "none"
+        and error != "no new verified note; existing notes are already processed"
+        and not error.startswith("baseline initialized with ")
+    ]
+
+
+def _write_daemon_status(pipeline: Pipeline, value: dict[str, object]) -> None:
+    path = pipeline.settings.data_dir / "daemon_status.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+    temporary.replace(path)
+
+
 class Pipeline:
     def __init__(
         self,
@@ -669,8 +695,70 @@ async def run_daemon(pipelines: list[Pipeline]) -> None:
     while True:
         for pipeline in pipelines:
             lock_path = pipeline.settings.data_dir / ".collector.lock"
-            with collector_lock(lock_path):
-                await pipeline.run_once()
+            started_at = datetime.now(zone)
+            _write_daemon_status(
+                pipeline,
+                {
+                    "account_id": pipeline.settings.account_id,
+                    "state": "running",
+                    "started_at": started_at.isoformat(),
+                    "updated_at": started_at.isoformat(),
+                },
+            )
+            report_path: Path | None = None
+            try:
+                with collector_lock(lock_path):
+                    report_path = await pipeline.run_once()
+            except Exception as exc:
+                LOGGER.error(
+                    "scheduled check crashed account=%s error=%s",
+                    pipeline.settings.account_id,
+                    type(exc).__name__,
+                )
+                report_path = pipeline._write_report(
+                    pipeline.settings.data_dir / "daily",
+                    None,
+                    [f"scheduled check crashed: {type(exc).__name__}"],
+                    [],
+                    None,
+                    "run-once",
+                    None,
+                )
+
+            finished_at = datetime.now(zone)
+            errors = _report_errors(report_path) if report_path else ["report unavailable"]
+            state = "error" if errors else "ok"
+            checks_dir = pipeline.settings.data_dir / "checks"
+            checks_dir.mkdir(parents=True, exist_ok=True)
+            archived_report = checks_dir / (
+                f"{finished_at:%Y-%m-%d_%H-%M-%S}_{pipeline.settings.account_id}.md"
+            )
+            if report_path is not None and report_path.exists():
+                shutil.copy2(report_path, archived_report)
+            _write_daemon_status(
+                pipeline,
+                {
+                    "account_id": pipeline.settings.account_id,
+                    "state": state,
+                    "started_at": started_at.isoformat(),
+                    "finished_at": finished_at.isoformat(),
+                    "updated_at": finished_at.isoformat(),
+                    "report_path": str(archived_report),
+                },
+            )
+            if state == "error":
+                LOGGER.error(
+                    "scheduled check finished with errors account=%s report=%s error_count=%d",
+                    pipeline.settings.account_id,
+                    archived_report,
+                    len(errors),
+                )
+            else:
+                LOGGER.info(
+                    "scheduled check completed account=%s report=%s",
+                    pipeline.settings.account_id,
+                    archived_report,
+                )
         now = datetime.now(zone)
         next_run = now.replace(hour=9, minute=0, second=0, microsecond=0)
         if next_run <= now:
